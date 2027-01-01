@@ -366,6 +366,42 @@ def test_fill_input_no_clear_skips_ctrl_a():
     assert "Backspace" not in keys_seen
 
 
+# --- scroll ---
+
+def _scroll_calls(visibility, fail_wheel=False):
+    """What scroll() sends to a tab whose visibilityState is `visibility` (an exception: the page does not answer)."""
+    sent = []
+
+    def fake_cdp(method, **params):
+        if params.get("expression") == "document.visibilityState":
+            if isinstance(visibility, Exception):
+                raise visibility
+            return {"result": {"value": visibility}}
+        sent.append((method, params.get("enabled")))
+        if fail_wheel and method == "Input.dispatchMouseEvent":
+            raise RuntimeError("no such tab")
+        return {"result": {"value": True}}
+
+    with patch("browser_harness.helpers.cdp", side_effect=fake_cdp):
+        try:
+            helpers.scroll(10, 20, dy=300)
+        except RuntimeError:
+            assert fail_wheel
+    return sent
+
+
+@pytest.mark.parametrize("visibility", ["visible", TimeoutError("dialog")])
+def test_scroll_only_turns_the_wheel_on_a_visible_tab(visibility):
+    assert _scroll_calls(visibility) == [("Input.dispatchMouseEvent", None)]
+
+
+@pytest.mark.parametrize("fail_wheel", [False, True])
+def test_scroll_emulates_focus_while_the_wheel_turns_on_a_hidden_tab(fail_wheel):
+    sent = _scroll_calls("hidden", fail_wheel)
+    assert sent[:2] == [("Emulation.setFocusEmulationEnabled", True), ("Input.dispatchMouseEvent", None)]
+    assert sent[-1] == ("Emulation.setFocusEmulationEnabled", False)
+
+
 # --- wait_for_element ---
 
 def test_wait_for_element_returns_true_when_found_immediately():
@@ -387,6 +423,27 @@ def test_wait_for_element_returns_false_on_timeout():
         mock_time.time.side_effect = [start, start + 5.0]
         mock_time.sleep = lambda _: None
         assert helpers.wait_for_element("#missing", timeout=1.0) is False
+
+
+@pytest.mark.parametrize("wait", [lambda timeout: helpers.wait_for_element("#target", timeout=timeout), helpers.wait_for_load])
+def test_waits_ask_the_page_even_with_a_zero_timeout(wait):
+    # timeout=0 returned False without asking: an element that is there was reported as missing.
+    for there in (True, False):
+        with patch("browser_harness.helpers.js", return_value=there) as js:
+            assert wait(0) is there
+        js.assert_called_once()
+
+
+@pytest.mark.parametrize("wait", [lambda timeout: helpers.wait_for_element("#target", timeout=timeout), helpers.wait_for_load])
+def test_waits_ask_once_more_at_the_deadline(wait):
+    # What came after the last 0.3 s pause began was reported as missing.
+    clock = [100.0]
+    with patch("browser_harness.helpers.js", side_effect=lambda *_: clock[0] >= 100.45), \
+         patch("browser_harness.helpers.time") as mock_time:
+        mock_time.time.side_effect = lambda: clock[0]
+        mock_time.sleep.side_effect = lambda s: clock.__setitem__(0, clock[0] + s)
+        assert wait(0.5) is True
+    assert clock[0] == pytest.approx(100.5)
 
 
 def test_wait_for_element_visible_uses_check_visibility():
